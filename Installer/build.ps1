@@ -1,4 +1,4 @@
-# 一括リネーム工房 (無料版) publish手順
+﻿# 一括リネーム工房 (無料版) publish手順
 # 実行後、Inno Setupで FileRenameKoubou.iss をコンパイルするとインストーラーができる。
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
