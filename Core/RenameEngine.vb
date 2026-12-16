@@ -1,4 +1,6 @@
+Imports System.Globalization
 Imports System.IO
+Imports System.Text
 
 ''' <summary>
 ''' プレビュー生成・衝突検出・実行・元に戻すの中核(無料版/有料版共通)。
@@ -8,9 +10,10 @@ Imports System.IO
 Public Module RenameEngine
 
     Private ReadOnly ReservedNames As New HashSet(Of String)(
-        {"CON", "PRN", "AUX", "NUL",
-         "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
-         "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"},
+        {"CON", "PRN", "AUX", "NUL", "CLOCK$",
+         "COM0", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+         "LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+         "COM¹", "COM²", "COM³", "LPT¹", "LPT²", "LPT³"},
         StringComparer.OrdinalIgnoreCase)
 
     ''' <summary>対象ファイルを決定的な順序に並べる(重複パスは除く)。</summary>
@@ -48,6 +51,8 @@ Public Module RenameEngine
                                          StringComparison.OrdinalIgnoreCase)
                             newBase = oldBase.Replace(rule.FindText, rule.ReplaceText, cmp)
                         End If
+                    Case RenameMode.Template
+                        newBase = ExpandTemplate(rule.TemplateText, path, rule, i)
                     Case RenameMode.DateTime
                         Dim dt = File.GetLastWriteTime(path)
                         newBase = rule.Prefix & dt.ToString(rule.DateFormat) & rule.Suffix
@@ -66,15 +71,132 @@ Public Module RenameEngine
             Catch ex As Exception
                 item.NewName = IO.Path.GetFileName(path)
                 item.Note = "名前を作れませんでした: " & ex.Message
+                item.BlockedReason = item.Note
             End Try
             items.Add(item)
         Next
 
-        If rule.Mode = RenameMode.DateTime AndAlso rule.AutoNumberOnDuplicate Then
+        If (rule.Mode = RenameMode.DateTime OrElse rule.Mode = RenameMode.Template) AndAlso
+           rule.AutoNumberOnDuplicate Then
             ApplyAutoNumber(items)
         End If
         ValidatePlan(items)
         Return items
+    End Function
+
+
+    ''' <summary>
+    ''' テンプレート置換。使える置換子:
+    ''' {seq} {seq:001}(桁数) / {name}(元の名前) {ext}(拡張子・ドットなし)
+    ''' {parent}(親フォルダ名) / {modified} {modified:yyyyMMdd}(更新日時)
+    ''' {created} {created:yyyyMMdd}(作成日時) / {today} {today:yyyyMMdd}
+    ''' {{ と }} は波括弧そのもの。未知の置換子・閉じ忘れは FormatException。
+    ''' 拡張子は呼び出し側で自動で付ける。
+    ''' </summary>
+    Public Function ExpandTemplate(template As String, sourcePath As String,
+                                   rule As RenameRule, index As Integer) As String
+        If String.IsNullOrWhiteSpace(template) Then
+            Throw New FormatException("テンプレートが空です")
+        End If
+        Dim oldBase = Path.GetFileNameWithoutExtension(sourcePath)
+        Dim ext = Path.GetExtension(sourcePath)
+        If ext.StartsWith(".") Then ext = ext.Substring(1)
+        Dim parentDir = Path.GetDirectoryName(Path.GetFullPath(sourcePath))
+        Dim parent = If(parentDir Is Nothing, "", Path.GetFileName(parentDir))
+        Dim sb As New StringBuilder()
+        Dim i As Integer = 0
+        While i < template.Length
+            Dim c = template(i)
+            If c = "{"c Then
+                If i + 1 < template.Length AndAlso template(i + 1) = "{"c Then
+                    sb.Append("{"c) : i += 2 : Continue While
+                End If
+                Dim closeIdx = template.IndexOf("}"c, i + 1)
+                If closeIdx < 0 Then
+                    Throw New FormatException("テンプレートの } が閉じていません")
+                End If
+                Dim inner = template.Substring(i + 1, closeIdx - i - 1).Trim()
+                sb.Append(ExpandPlaceholder(inner, sourcePath, rule, index,
+                                            oldBase, ext, parent))
+                i = closeIdx + 1
+            ElseIf c = "}"c Then
+                If i + 1 < template.Length AndAlso template(i + 1) = "}"c Then
+                    sb.Append("}"c) : i += 2
+                Else
+                    Throw New FormatException("テンプレートの } に対応する { がありません")
+                End If
+            Else
+                sb.Append(c) : i += 1
+            End If
+        End While
+        Return sb.ToString()
+    End Function
+
+    Private Function ExpandPlaceholder(inner As String, sourcePath As String,
+                                       rule As RenameRule, index As Integer,
+                                       oldBase As String, ext As String,
+                                       parent As String) As String
+        Dim colon = inner.IndexOf(":"c)
+        Dim key = If(colon >= 0, inner.Substring(0, colon), inner).
+            Trim().ToLowerInvariant()
+        Dim arg = If(colon >= 0, inner.Substring(colon + 1).Trim(), "")
+        Select Case key
+            Case "seq", "index"
+                Dim num = rule.StartNumber + index * rule.StepNumber
+                Dim digits = rule.Digits
+                If arg <> "" Then
+                    Dim parsed As Integer
+                    If arg.Length > 1 AndAlso arg.StartsWith("0") AndAlso
+                       arg.All(Function(ch) Char.IsDigit(ch)) Then
+                        ' {seq:001} のような書式指定は長さが桁数
+                        digits = arg.Length
+                    ElseIf Integer.TryParse(arg, parsed) AndAlso parsed >= 1 AndAlso
+                           parsed <= 18 Then
+                        digits = parsed
+                    Else
+                        Throw New FormatException(
+                            $"seq の桁数指定が不正です: {{{inner}}}")
+                    End If
+                End If
+                If num >= 0 AndAlso digits > 0 Then
+                    Return num.ToString("D" & digits.ToString(),
+                                        CultureInfo.InvariantCulture)
+                End If
+                Return num.ToString(CultureInfo.InvariantCulture)
+            Case "name", "original"
+                If arg <> "" Then Throw UnknownPlaceholder(inner)
+                Return oldBase
+            Case "ext"
+                If arg <> "" Then Throw UnknownPlaceholder(inner)
+                Return ext
+            Case "parent"
+                If arg <> "" Then Throw UnknownPlaceholder(inner)
+                Return parent
+            Case "modified", "created", "today"
+                Dim dt As DateTime
+                If key = "modified" Then
+                    dt = File.GetLastWriteTime(sourcePath)
+                ElseIf key = "created" Then
+                    dt = File.GetCreationTime(sourcePath)
+                Else
+                    dt = DateTime.Today
+                End If
+                Dim fmt = If(arg = "", "yyyyMMdd", arg)
+                Try
+                    Return dt.ToString(fmt, CultureInfo.InvariantCulture)
+                Catch ex As FormatException
+                    Throw New FormatException(
+                        $"日付の書式が不正です: {{{inner}}}")
+                End Try
+            Case Else
+                Throw UnknownPlaceholder(inner)
+        End Select
+    End Function
+
+    Private Function UnknownPlaceholder(inner As String) As FormatException
+        Return New FormatException(
+            $"使えないテンプレート置換子です: {{{inner}}}" &
+            "(seq/name/ext/parent/modified/created/today が使えます)")
     End Function
 
     ''' <summary>
@@ -123,11 +245,38 @@ Public Module RenameEngine
             If item.IsChanged Then movingSources.Add(item.SourcePath)
         Next
 
+        Dim sourceCounts As New Dictionary(Of String, Integer)(StringComparer.OrdinalIgnoreCase)
+        For Each item In items
+            Dim n As Integer = 0
+            sourceCounts.TryGetValue(item.SourcePath, n)
+            sourceCounts(item.SourcePath) = n + 1
+        Next
+
         For Each item In items
             item.Message = ""
+            If item.BlockedReason <> "" Then
+                item.Status = PlanStatus.Error
+                item.Message = item.BlockedReason
+                Continue For
+            End If
+            If sourceCounts(item.SourcePath) >= 2 Then
+                item.Status = PlanStatus.Error
+                item.Message = "同じファイルが重複して含まれています"
+                Continue For
+            End If
+            If Directory.Exists(item.SourcePath) Then
+                item.Status = PlanStatus.Error
+                item.Message = "フォルダはリネーム対象にできません"
+                Continue For
+            End If
             If Not File.Exists(item.SourcePath) Then
                 item.Status = PlanStatus.Error
                 item.Message = "元のファイルが見つかりません"
+                Continue For
+            End If
+            If item.IsChanged AndAlso item.TargetPath.Length >= 260 Then
+                item.Status = PlanStatus.Error
+                item.Message = "変更後のパスが長すぎます(260文字未満にしてください)"
                 Continue For
             End If
             Dim problem = CheckNewName(item.NewName)
@@ -161,24 +310,39 @@ Public Module RenameEngine
     Public Function CheckNewName(newName As String) As String
         If String.IsNullOrWhiteSpace(newName) Then Return "名前が空です"
         If newName.Length > 255 Then Return "名前が長すぎます(255文字まで)"
-        If newName.EndsWith(".") OrElse newName.EndsWith(" ") Then
-            Return "末尾にピリオドや空白は使えません"
+        If newName.StartsWith(" ") OrElse newName.EndsWith(".") OrElse
+           newName.EndsWith(" ") Then
+            Return "先頭の空白や末尾のピリオド・空白は使えません"
         End If
+        For Each c In newName
+            If Char.IsControl(c) Then
+                Return "制御文字は使えません"
+            End If
+        Next
         For Each c In Path.GetInvalidFileNameChars()
             If newName.IndexOf(c) >= 0 Then Return $"使えない文字が含まれています: {c}"
         Next
         Dim base = Path.GetFileNameWithoutExtension(newName)
         If String.IsNullOrWhiteSpace(base) Then Return "拡張子の前の名前が空です"
-        If ReservedNames.Contains(base) Then Return $"予約名は使えません: {base}"
+        If base.EndsWith(".") OrElse base.EndsWith(" ") Then
+            Return "拡張子の前の末尾にピリオドや空白は使えません"
+        End If
+        ' CON.txt / con .txt / CON. のような形も予約名として止める
+        Dim reservedKey = base.TrimEnd("."c, " "c)
+        If ReservedNames.Contains(reservedKey) Then
+            Return $"予約名は使えません: {reservedKey}"
+        End If
         Return ""
     End Function
 
     ''' <summary>
-    ''' プレビュー通りに実行する。エラーがあれば何も変更しない。
-    ''' 成功したら履歴へ記録する(history が Nothing なら記録しない)。
+    ''' プレビュー通りに実行する。実行直前に再検証し、エラーがあれば何も変更しない。
+    ''' 履歴がある場合は移動前に executing 状態で保存するので、途中失敗や
+    ''' 強制終了の後でも履歴から元に戻せる。履歴を保存できなければ実行しない。
     ''' </summary>
     Public Function Execute(items As List(Of RenamePlanItem),
                             history As HistoryStore) As ExecuteResult
+        ValidatePlan(items)
         Dim errors = items.Where(Function(it) it.Status = PlanStatus.Error).ToList()
         If errors.Count > 0 Then
             Return New ExecuteResult With {
@@ -191,35 +355,68 @@ Public Module RenameEngine
                 .Success = False, .Message = "変更対象がありません。"}
         End If
 
-        Dim moves = changed.Select(Function(it) (it.SourcePath, it.TargetPath)).ToList()
-        Dim err = TwoPhaseMove(moves)
-        If err <> "" Then
-            Return New ExecuteResult With {
-                .Success = False,
-                .Message = "途中で失敗したため、できる範囲で元に戻しました。" & vbLf & err}
-        End If
-
         Dim entry As New HistoryEntry With {
-            .TimestampText = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")}
+            .TimestampText = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
+            .State = "executing"}
         For Each it In changed
             entry.Items.Add(New HistoryItem With {
-                .OldPath = it.SourcePath, .NewPath = it.TargetPath})
+                .OldPath = it.SourcePath, .NewPath = it.TargetPath,
+                .TempPath = MakeTempPath(it.SourcePath)})
         Next
 
-        Dim note = ""
         If history IsNot Nothing Then
             Try
                 history.Add(entry)
             Catch ex As Exception
-                note = $"{vbLf}(履歴の保存に失敗しました: {ex.Message})"
+                Return New ExecuteResult With {
+                    .Success = False,
+                    .Message = "履歴を保存できないため実行しませんでした" &
+                               $"(元に戻せなくなるのを防ぐため)。{vbLf}{ex.Message}"}
             End Try
         End If
+
+        Dim moves = entry.Items.Select(
+            Function(it) (it.OldPath, it.NewPath, it.TempPath)).ToList()
+        Dim err = TwoPhaseMove(moves)
+        If err <> "" Then
+            entry.State = "partial"
+            Dim note = SaveHistoryNote(history)
+            Return New ExecuteResult With {
+                .Success = False, .Entry = entry,
+                .Message = "途中で失敗しました。履歴に途中失敗として記録したので、" &
+                           "「選んだ履歴を元に戻す」で元の名前に戻せます。" &
+                           vbLf & err & note}
+        End If
+
+        entry.State = "completed"
+        Dim saveNote = SaveHistoryNote(history)
         Return New ExecuteResult With {
             .Success = True, .RenamedCount = changed.Count, .Entry = entry,
-            .Message = $"{changed.Count}件のリネームが完了しました。{note}"}
+            .Message = $"{changed.Count}件のリネームが完了しました。{saveNote}"}
     End Function
 
-    ''' <summary>履歴1件を元に戻す。戻せない状態なら何も変更しない。</summary>
+    Private Function SaveHistoryNote(history As HistoryStore) As String
+        If history Is Nothing Then Return ""
+        Try
+            history.Save()
+            Return ""
+        Catch ex As Exception
+            Return $"{vbLf}(履歴の保存に失敗しました: {ex.Message})"
+        End Try
+    End Function
+
+    Private Function MakeTempPath(sourcePath As String) As String
+        Dim dir = Path.GetDirectoryName(sourcePath)
+        Return Path.Combine(If(dir, ""),
+            ".frk-tmp-" & Guid.NewGuid().ToString("N") &
+            Path.GetExtension(sourcePath))
+    End Function
+
+    ''' <summary>
+    ''' 履歴1件を元に戻す。完了済みだけでなく、途中失敗・実行中(executing)で
+    ''' ファイルが新名/一時名/旧名のどこにあっても戻せる。
+    ''' どこにも無いファイルや、戻し先を別ファイルが占めている場合は何も変更しない。
+    ''' </summary>
     Public Function Undo(entry As HistoryEntry, history As HistoryStore) As ExecuteResult
         If entry Is Nothing Then
             Return New ExecuteResult With {.Success = False, .Message = "戻す履歴がありません。"}
@@ -227,70 +424,89 @@ Public Module RenameEngine
         If entry.Undone Then
             Return New ExecuteResult With {.Success = False, .Message = "この履歴は既に戻し済みです。"}
         End If
-        Dim newPaths As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase)
+
+        ' 現在地の特定: 新名 -> 一時名 -> 旧名(未移動)の順
+        Dim currentPaths As New List(Of String)
         For Each it In entry.Items
-            newPaths.Add(it.NewPath)
-        Next
-        For Each it In entry.Items
-            If Not File.Exists(it.NewPath) Then
+            Dim current As String = Nothing
+            For Each candidate In {it.NewPath, it.TempPath, it.OldPath}
+                If candidate <> "" AndAlso File.Exists(candidate) Then
+                    current = candidate
+                    Exit For
+                End If
+            Next
+            If current Is Nothing Then
                 Return New ExecuteResult With {
                     .Success = False,
-                    .Message = $"戻す対象が見つかりません: {it.NewPath}"}
+                    .Message = $"戻す対象が見つかりません(新名・一時名・旧名のいずれにもありません): {it.NewPath}"}
             End If
+            currentPaths.Add(current)
+        Next
+
+        Dim currentSet As New HashSet(Of String)(currentPaths,
+                                                  StringComparer.OrdinalIgnoreCase)
+        For i As Integer = 0 To entry.Items.Count - 1
+            Dim it = entry.Items(i)
+            If String.Equals(currentPaths(i), it.OldPath,
+                             StringComparison.OrdinalIgnoreCase) Then Continue For
             Dim occupied = File.Exists(it.OldPath) OrElse Directory.Exists(it.OldPath)
-            If occupied AndAlso Not newPaths.Contains(it.OldPath) AndAlso
-               Not String.Equals(it.OldPath, it.NewPath, StringComparison.OrdinalIgnoreCase) Then
+            If occupied AndAlso Not currentSet.Contains(it.OldPath) Then
                 Return New ExecuteResult With {
                     .Success = False,
                     .Message = $"元の場所に同名のファイルがあるため戻せません: {it.OldPath}"}
             End If
         Next
 
-        Dim moves = entry.Items.Select(Function(it) (it.NewPath, it.OldPath)).ToList()
+        Dim moves As New List(Of (FromPath As String, ToPath As String, TempPath As String))
+        For i As Integer = 0 To entry.Items.Count - 1
+            If Not String.Equals(currentPaths(i), entry.Items(i).OldPath,
+                                 StringComparison.OrdinalIgnoreCase) Then
+                moves.Add((currentPaths(i), entry.Items(i).OldPath,
+                           MakeTempPath(currentPaths(i))))
+            End If
+        Next
+
+        entry.State = "undoing"
+        Dim preNote = SaveHistoryNote(history)
         Dim err = TwoPhaseMove(moves)
         If err <> "" Then
+            entry.State = "partial"
+            Dim note = SaveHistoryNote(history)
             Return New ExecuteResult With {
-                .Success = False,
-                .Message = "元に戻す途中で失敗し、できる範囲で復旧しました。" & vbLf & err}
+                .Success = False, .Entry = entry,
+                .Message = "元に戻す途中で失敗しました。履歴から再度戻す操作を試せます。" &
+                           vbLf & err & note}
         End If
 
         entry.Undone = True
+        entry.State = "completed"
         entry.UndoneAtText = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")
-        Dim note = ""
-        If history IsNot Nothing Then
-            Try
-                history.Save()
-            Catch ex As Exception
-                note = $"{vbLf}(履歴の保存に失敗しました: {ex.Message})"
-            End Try
-        End If
+        Dim saveNote = SaveHistoryNote(history)
         Return New ExecuteResult With {
             .Success = True, .RenamedCount = entry.Items.Count, .Entry = entry,
-            .Message = $"{entry.Items.Count}件を元の名前に戻しました。{note}"}
+            .Message = $"{entry.Items.Count}件を元の名前に戻しました。{preNote}{saveNote}"}
     End Function
 
     ''' <summary>
-    ''' 一時名経由の2段階移動。失敗したら移動済み分を元へ戻そうとする。
-    ''' 成功時は空文字、失敗時はエラー内容を返す。
+    ''' 一時名経由の2段階移動(一時名は呼び出し側で決めて履歴に保存済み)。
+    ''' 失敗したら移動済み分を元へ戻そうとするが、戻し切れなかった分も
+    ''' 履歴の一時名/新名から追跡できる。成功時は空文字、失敗時はエラー内容。
     ''' </summary>
-    Private Function TwoPhaseMove(moves As List(Of (FromPath As String, ToPath As String))) As String
-        Dim tempPaths As New Dictionary(Of String, String)(StringComparer.OrdinalIgnoreCase)
-        Dim atTarget As New List(Of (FromPath As String, ToPath As String))
+    Private Function TwoPhaseMove(
+            moves As List(Of (FromPath As String, ToPath As String, TempPath As String))) As String
+        Dim atTemp As New List(Of (FromPath As String, ToPath As String, TempPath As String))
+        Dim atTarget As New List(Of (FromPath As String, ToPath As String, TempPath As String))
         Try
             For Each m In moves
-                Dim dir = Path.GetDirectoryName(m.FromPath)
-                Dim temp = Path.Combine(dir,
-                    ".frk-tmp-" & Guid.NewGuid().ToString("N") & Path.GetExtension(m.FromPath))
-                File.Move(m.FromPath, temp)
-                tempPaths(m.FromPath) = temp
+                File.Move(m.FromPath, m.TempPath)
+                atTemp.Add(m)
             Next
             For Each m In moves
-                File.Move(tempPaths(m.FromPath), m.ToPath)
+                File.Move(m.TempPath, m.ToPath)
                 atTarget.Add(m)
             Next
             Return ""
         Catch ex As Exception
-            ' 復旧: 移動先へ行ったもの・一時名のままのものを元の場所へ
             For Each m In atTarget
                 Try
                     If File.Exists(m.ToPath) AndAlso Not File.Exists(m.FromPath) Then
@@ -299,12 +515,10 @@ Public Module RenameEngine
                 Catch
                 End Try
             Next
-            For Each m In moves
+            For Each m In atTemp
                 Try
-                    Dim temp As String = Nothing
-                    If tempPaths.TryGetValue(m.FromPath, temp) AndAlso
-                       File.Exists(temp) AndAlso Not File.Exists(m.FromPath) Then
-                        File.Move(temp, m.FromPath)
+                    If File.Exists(m.TempPath) AndAlso Not File.Exists(m.FromPath) Then
+                        File.Move(m.TempPath, m.FromPath)
                     End If
                 Catch
                 End Try

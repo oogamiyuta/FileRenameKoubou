@@ -50,6 +50,18 @@ Public Module EditionGate
         End Get
     End Property
 
+    Public ReadOnly Property CanTemplateRename As Boolean
+        Get
+            Return True
+        End Get
+    End Property
+
+    Public ReadOnly Property CanSendToIntake As Boolean
+        Get
+            Return True
+        End Get
+    End Property
+
     Public ReadOnly Property CanUndo As Boolean
         Get
             Return True

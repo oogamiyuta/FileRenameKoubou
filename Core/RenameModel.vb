@@ -5,6 +5,7 @@ Public Enum RenameMode
     Sequence = 0   ' 連番
     Replace = 1    ' 文字列置換
     DateTime = 2   ' 日付(更新日時)
+    Template = 3   ' テンプレート置換({seq:001} など)
 End Enum
 
 ''' <summary>リネームルール。拡張子は常に元のものを保持する。</summary>
@@ -31,6 +32,9 @@ Public Class RenameRule
     ''' <summary>日付命名で同名になったら _002 のように連番を付けて避ける。</summary>
     Public Property AutoNumberOnDuplicate As Boolean = True
 
+    ' テンプレート(拡張子は自動で付く。{seq:001}/{modified:yyyyMMdd}/{parent}/{name} など)
+    Public Property TemplateText As String = "{parent}_{seq:001}"
+
     Public Function Clone() As RenameRule
         Return New RenameRule With {
             .Mode = Mode, .Prefix = Prefix, .Suffix = Suffix,
@@ -38,7 +42,8 @@ Public Class RenameRule
             .Digits = Digits, .KeepOriginalName = KeepOriginalName,
             .FindText = FindText, .ReplaceText = ReplaceText,
             .CaseSensitive = CaseSensitive, .DateFormat = DateFormat,
-            .AutoNumberOnDuplicate = AutoNumberOnDuplicate}
+            .AutoNumberOnDuplicate = AutoNumberOnDuplicate,
+            .TemplateText = TemplateText}
     End Function
 End Class
 
@@ -57,6 +62,9 @@ Public Class RenamePlanItem
     Public Property Message As String = ""
     ''' <summary>補足メモ(検証では消えない)。</summary>
     Public Property Note As String = ""
+    ''' <summary>名前生成側で確定したエラー理由(不正な正規表現・未知のテンプレート等)。
+    ''' 検証(ValidatePlan)でも上書きされず、実行前に必ず止まる。</summary>
+    Public Property BlockedReason As String = ""
 
     Public ReadOnly Property OldName As String
         Get
@@ -91,9 +99,15 @@ Public Class HistoryEntry
     Public Property Items As New List(Of HistoryItem)
     Public Property Undone As Boolean = False
     Public Property UndoneAtText As String = ""
+    ''' <summary>進行状態: completed / executing / partial / undoing。
+    ''' 実行前に executing で保存するので、途中失敗・強制終了後も戻せる。
+    ''' 旧履歴ファイルには無いため既定は completed。</summary>
+    Public Property State As String = "completed"
 
     Public Overrides Function ToString() As String
-        Dim mark = If(Undone, "(戻し済み) ", "")
+        Dim mark = If(Undone, "(戻し済み) ",
+                      If(State = "partial" OrElse State = "executing" OrElse
+                         State = "undoing", "(途中失敗・要確認) ", ""))
         Return $"{mark}{TimestampText}  {Items.Count}件"
     End Function
 End Class
@@ -101,6 +115,9 @@ End Class
 Public Class HistoryItem
     Public Property OldPath As String = ""
     Public Property NewPath As String = ""
+    ''' <summary>2段階移動の一時名。実行前に決めて保存し、
+    ''' 途中失敗時にファイルが一時名のままでも見つけて戻せるようにする。</summary>
+    Public Property TempPath As String = ""
 End Class
 
 Public Class ExecuteResult

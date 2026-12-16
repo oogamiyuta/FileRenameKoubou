@@ -30,7 +30,7 @@ Public Module Program
             Sub(sender, e) HandleCrash(e.Exception)
         AddHandler AppDomain.CurrentDomain.UnhandledException,
             Sub(sender, e) HandleCrash(TryCast(e.ExceptionObject, Exception))
-        Application.Run(New MainForm())
+        Application.Run(New MainForm(PathIntake.ParseLaunchArgs(args)))
         Return 0
     End Function
 

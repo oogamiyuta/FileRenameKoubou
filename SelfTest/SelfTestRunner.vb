@@ -30,6 +30,10 @@ Public Module SelfTestRunner
         TestUndoConflict(work, outputDir)
         TestHistoryStore(outputDir)
         TestSettingsRoundTrip(outputDir)
+        TestIntake(work, outputDir)
+        TestTemplate(work)
+        TestJournalRecovery(work, outputDir)
+        TestInvalidNamesExtra()
         TestEditionGates()
         WriteSamples(outputDir)
 
@@ -336,11 +340,197 @@ Public Module SelfTestRunner
               EditionGate.Current = Edition.Free)
         Check("版 無料機能が開いている",
               EditionGate.CanSequenceRename AndAlso EditionGate.CanReplaceRename AndAlso
-              EditionGate.CanDateRename AndAlso EditionGate.CanUndo)
+              EditionGate.CanDateRename AndAlso EditionGate.CanUndo AndAlso
+              EditionGate.CanTemplateRename AndAlso EditionGate.CanSendToIntake)
         Check("版 有料機能は閉じている",
               Not EditionGate.CanExifRename AndAlso Not EditionGate.CanRegexReplace AndAlso
               Not EditionGate.CanSaveRulePresets AndAlso
               Not EditionGate.CanProcessSubfolders)
+    End Sub
+
+    ' ---------- 取り込み(ドロップ/送る/引数) ----------
+
+    Private Sub TestIntake(work As String, outputDir As String)
+        Dim dir = Path.Combine(work, "intake")
+        Dim files = MakeFiles(dir, "a.txt", "b.txt")
+        Directory.CreateDirectory(Path.Combine(dir, "sub"))
+        File.WriteAllText(Path.Combine(dir, "sub", "c.txt"), "x")
+        Dim other = MakeFiles(Path.Combine(work, "intake2"), "d.txt")
+
+        Dim parsed = PathIntake.ParseLaunchArgs(
+            {"--selftest", "out", files(0), "--unknown", other(0)})
+        Check("取込 引数解析はオプションを除く",
+              parsed.Count = 2 AndAlso parsed(0) = files(0))
+
+        Dim expanded = PathIntake.ExpandIntake({dir, other(0), files(0),
+                                                Path.Combine(dir, "missing.txt")})
+        Check("取込 フォルダ展開+重複除去+存在しないもの除外",
+              expanded.Count = 3, $"(count={expanded.Count})")
+        Dim recursive = PathIntake.ExpandIntake({dir}, recursive:=True)
+        Check("取込 再帰展開はサブフォルダも含む", recursive.Count = 3)
+
+        Dim merged = PathIntake.MergePaths({files(0)}, {files(0), files(1)})
+        Check("取込 合流は重複しない", merged.Count = 2)
+
+        ' 「送る」登録は一時フォルダを送り先にして検証(実SendToは触らない)
+        Dim sendToDir = Path.Combine(outputDir, "sendto")
+        Directory.CreateDirectory(sendToDir)
+        Check("送る 未登録", Not PathIntake.IsSendToRegistered("テスト工房", sendToDir))
+        PathIntake.RegisterSendTo(
+            Path.Combine(dir, "a.txt"), "テスト工房", sendToDir)
+        Check("送る 登録でショートカットができる",
+              PathIntake.IsSendToRegistered("テスト工房", sendToDir) AndAlso
+              File.Exists(PathIntake.SendToShortcutPath("テスト工房", sendToDir)))
+        Check("送る 解除できる",
+              PathIntake.UnregisterSendTo("テスト工房", sendToDir) AndAlso
+              Not PathIntake.IsSendToRegistered("テスト工房", sendToDir))
+        Check("送る 無いものの解除はFalse",
+              Not PathIntake.UnregisterSendTo("テスト工房", sendToDir))
+    End Sub
+
+    ' ---------- テンプレート ----------
+
+    Private Sub TestTemplate(work As String)
+        Dim dir = Path.Combine(work, "tpl", "旅行")
+        Dim files = MakeFiles(dir, "IMG_1.jpg", "IMG_2.jpg")
+        File.SetLastWriteTime(files(0), New DateTime(2026, 12, 15, 10, 30, 45))
+        File.SetLastWriteTime(files(1), New DateTime(2026, 12, 16, 9, 0, 0))
+        Dim rule As New RenameRule With {
+            .Mode = RenameMode.Template,
+            .TemplateText = "{parent}_{modified:yyyyMMdd}_{seq:001}",
+            .StartNumber = 1, .StepNumber = 1}
+        Dim plan = RenameEngine.BuildPreview(files, rule)
+        CheckEqual("テンプレート parent+modified+seq",
+                   "旅行_20261215_001.jpg", plan(0).NewName)
+        CheckEqual("テンプレート 2件目", "旅行_20261216_002.jpg", plan(1).NewName)
+        Check("テンプレート 全件変更可",
+              plan.All(Function(it) it.Status = PlanStatus.Ok))
+
+        Dim ruleName As New RenameRule With {
+            .Mode = RenameMode.Template, .TemplateText = "{name}_{ext}_{seq:3}"}
+        CheckEqual("テンプレート name+ext+seq桁数", "IMG_1_jpg_001.jpg",
+                   RenameEngine.BuildPreview(files, ruleName)(0).NewName)
+
+        Dim ruleCreated As New RenameRule With {
+            .Mode = RenameMode.Template, .TemplateText = "{created:yyyy}_{seq}"}
+        Dim createdPlan = RenameEngine.BuildPreview({files(0)}, ruleCreated)
+        Check("テンプレート createdが展開される",
+              createdPlan(0).NewName.EndsWith("_001.jpg") AndAlso
+              createdPlan(0).Status = PlanStatus.Ok, createdPlan(0).NewName)
+
+        Dim ruleBad As New RenameRule With {
+            .Mode = RenameMode.Template, .TemplateText = "{unknown}_{seq}"}
+        Dim badPlan = RenameEngine.BuildPreview(files, ruleBad)
+        Check("テンプレート 未知の置換子はエラー",
+              badPlan.All(Function(it) it.Status = PlanStatus.Error))
+        Check("テンプレート 未知時は実行しない",
+              Not RenameEngine.Execute(badPlan, Nothing).Success AndAlso
+              File.Exists(files(0)))
+
+        Dim ruleUnclosed As New RenameRule With {
+            .Mode = RenameMode.Template, .TemplateText = "{seq"}
+        Check("テンプレート 閉じ忘れはエラー",
+              RenameEngine.BuildPreview(files, ruleUnclosed).
+                  All(Function(it) it.Status = PlanStatus.Error))
+
+        Dim ruleBrace As New RenameRule With {
+            .Mode = RenameMode.Template, .TemplateText = "{{seq}}_{seq:01}"}
+        CheckEqual("テンプレート 波括弧エスケープ", "{seq}_01.jpg",
+                   RenameEngine.BuildPreview({files(0)}, ruleBrace)(0).NewName)
+
+        ' テンプレート結果が予約名・禁止文字になればプレビューで止まる
+        Dim ruleReserved As New RenameRule With {
+            .Mode = RenameMode.Template, .TemplateText = "CON"}
+        Check("テンプレート 予約名はエラー",
+              RenameEngine.BuildPreview({files(0)}, ruleReserved)(0).Status =
+              PlanStatus.Error)
+    End Sub
+
+    ' ---------- 途中失敗ジャーナルと復旧 ----------
+
+    Private Sub TestJournalRecovery(work As String, outputDir As String)
+        ' 実行中(executing)のまま落ちた想定: 1件は一時名、1件は新名、1件は旧名
+        Dim dir = Path.Combine(work, "journal")
+        Directory.CreateDirectory(dir)
+        Dim oldA = Path.Combine(dir, "a.txt")
+        Dim newA = Path.Combine(dir, "new-a.txt")
+        Dim tempA = Path.Combine(dir, ".frk-tmp-aaa.txt")
+        Dim oldB = Path.Combine(dir, "b.txt")
+        Dim newB = Path.Combine(dir, "new-b.txt")
+        Dim oldC = Path.Combine(dir, "c.txt")
+        Dim newC = Path.Combine(dir, "new-c.txt")
+        File.WriteAllText(tempA, "A")
+        File.WriteAllText(newB, "B")
+        File.WriteAllText(oldC, "C")
+
+        Dim historyPath = Path.Combine(outputDir, "test-journal.json")
+        If File.Exists(historyPath) Then File.Delete(historyPath)
+        Dim history = HistoryStore.Load(historyPath)
+        Dim entry As New HistoryEntry With {
+            .TimestampText = "2026-12-16 00:00:00", .State = "executing"}
+        entry.Items.Add(New HistoryItem With {
+            .OldPath = oldA, .NewPath = newA, .TempPath = tempA})
+        entry.Items.Add(New HistoryItem With {
+            .OldPath = oldB, .NewPath = newB,
+            .TempPath = Path.Combine(dir, ".frk-tmp-bbb.txt")})
+        entry.Items.Add(New HistoryItem With {
+            .OldPath = oldC, .NewPath = newC,
+            .TempPath = Path.Combine(dir, ".frk-tmp-ccc.txt")})
+        history.Add(entry)
+
+        ' 再起動想定: 読み直して復旧対象として見つかり、元に戻せる
+        Dim reloaded = HistoryStore.Load(historyPath)
+        Check("ジャーナル 実行中履歴が復旧対象になる",
+              reloaded.RecoverableEntries().Count = 1)
+        Check("ジャーナル 一時名も保存される",
+              reloaded.Entries(0).Items(0).TempPath = tempA)
+        Dim undo = RenameEngine.Undo(reloaded.RecoverableEntries()(0), reloaded)
+        Check("ジャーナル 途中失敗から元に戻せる", undo.Success, undo.Message)
+        Check("ジャーナル 全件旧名に戻る",
+              File.ReadAllText(oldA).Trim() = "A" AndAlso
+              File.ReadAllText(oldB).Trim() = "B" AndAlso
+              File.ReadAllText(oldC).Trim() = "C")
+        Check("ジャーナル 戻した後は復旧対象でない",
+              HistoryStore.Load(historyPath).RecoverableEntries().Count = 0)
+
+        ' 実行は移動前に履歴へ書く: 成功後は completed で一時名付き
+        Dim dir2 = Path.Combine(work, "journal2")
+        Dim files = MakeFiles(dir2, "one.txt")
+        Dim history2 = HistoryStore.Load(
+            Path.Combine(outputDir, "test-journal2.json"))
+        Dim plan = RenameEngine.BuildPreview(
+            files, New RenameRule With {.Mode = RenameMode.Sequence,
+                                        .Prefix = "done", .Digits = 1})
+        Dim result = RenameEngine.Execute(plan, history2)
+        Check("ジャーナル 実行成功でcompleted",
+              result.Success AndAlso result.Entry.State = "completed")
+        Check("ジャーナル 一時名が記録される",
+              result.Entry.Items(0).TempPath.Contains(".frk-tmp-"))
+
+        ' プレビュー後に同名ファイルが現れたら、実行直前の再検証で止まる
+        Dim dir3 = Path.Combine(work, "stale")
+        Dim files3 = MakeFiles(dir3, "x.txt")
+        Dim plan3 = RenameEngine.BuildPreview(
+            files3, New RenameRule With {.Mode = RenameMode.Replace,
+                                         .FindText = "x", .ReplaceText = "y"})
+        Check("再検証 プレビュー時点は変更可", plan3(0).Status = PlanStatus.Ok)
+        File.WriteAllText(Path.Combine(dir3, "y.txt"), "blocker")
+        Dim stale = RenameEngine.Execute(plan3, Nothing)
+        Check("再検証 実行直前に衝突を検出して止まる",
+              Not stale.Success AndAlso File.Exists(files3(0)) AndAlso
+              File.ReadAllText(Path.Combine(dir3, "y.txt")).Trim() = "blocker")
+    End Sub
+
+    Private Sub TestInvalidNamesExtra()
+        Check("不正名 予約名+空白", RenameEngine.CheckNewName("con .txt") <> "")
+        Check("不正名 COM0", RenameEngine.CheckNewName("COM0.txt") <> "")
+        Check("不正名 CLOCK$", RenameEngine.CheckNewName("CLOCK$.txt") <> "")
+        Check("不正名 先頭空白", RenameEngine.CheckNewName(" abc.txt") <> "")
+        Check("不正名 拡張子前の末尾ピリオド",
+              RenameEngine.CheckNewName("abc..txt") <> "")
+        Check("不正名 制御文字",
+              RenameEngine.CheckNewName("a" & ChrW(1) & "b.txt") <> "")
+        Check("正常名 予約名に似た名前", RenameEngine.CheckNewName("console.txt") = "")
     End Sub
 
     Private Sub WriteSamples(outputDir As String)

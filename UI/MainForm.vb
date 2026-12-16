@@ -20,6 +20,9 @@ Public Class MainForm
     Protected _modeSequence As RadioButton
     Protected _modeReplace As RadioButton
     Protected _modeDate As RadioButton
+    Protected _modeTemplate As RadioButton
+    Protected _templateText As TextBox
+    Protected _execButton As Button
     Protected _prefixText As TextBox
     Protected _suffixText As TextBox
     Protected _startNum As NumericUpDown
@@ -40,7 +43,7 @@ Public Class MainForm
 
     Private _loading As Boolean = True
 
-    Public Sub New()
+    Public Sub New(Optional initialPaths As List(Of String) = Nothing)
         _settings = SettingsStore.LoadSettings()
         _history = HistoryStore.Load(HistoryStore.DefaultPath())
         BuildUi()
@@ -48,12 +51,44 @@ Public Class MainForm
         _folderText.Text = _settings.LastFolder
         _loading = False
         RefreshHistoryCombo()
-        If _settings.LastFolder <> "" AndAlso Directory.Exists(_settings.LastFolder) Then
+        If initialPaths IsNot Nothing AndAlso initialPaths.Count > 0 Then
+            ' 「送る」・引数起動で渡されたファイル/フォルダを取り込む
+            AcceptIntakePaths(initialPaths)
+        ElseIf _settings.LastFolder <> "" AndAlso Directory.Exists(_settings.LastFolder) Then
             RefreshFileList()
         Else
             SetStatus("フォルダを選ぶか、ファイル/フォルダをドラッグ&ドロップしてください。")
         End If
+        Dim recoverable = _history.RecoverableEntries()
+        If recoverable.Count > 0 Then
+            SetStatus($"途中失敗・実行中のままの履歴が{recoverable.Count}件あります。" &
+                      "履歴で「(途中失敗・要確認)」を選んで元に戻せます。")
+        End If
     End Sub
+
+    ''' <summary>
+    ''' ドロップ・「送る」・引数起動で渡されたパスを取り込む。
+    ''' 単一フォルダはフォルダ表示、それ以外は展開したファイル一覧として扱う。
+    ''' </summary>
+    Public Sub AcceptIntakePaths(paths As List(Of String))
+        If paths Is Nothing OrElse paths.Count = 0 Then Return
+        If paths.Count = 1 AndAlso Directory.Exists(paths(0)) Then
+            _droppedFiles = Nothing
+            _folderText.Text = paths(0)
+        Else
+            _droppedFiles = ExpandIntakePaths(paths)
+            _folderText.Text = "(取り込んだファイル)"
+        End If
+        RefreshFileList()
+        If _droppedFiles IsNot Nothing Then
+            SetStatus($"取り込み: {_droppedFiles.Count}件のファイルを対象にしました。")
+        End If
+    End Sub
+
+    ''' <summary>取り込み時のフォルダ展開。有料版で再帰展開に差し替え可能。</summary>
+    Protected Overridable Function ExpandIntakePaths(paths As List(Of String)) As List(Of String)
+        Return PathIntake.ExpandIntake(paths, recursive:=False)
+    End Function
 
     ' ---------- UI構築 ----------
 
@@ -71,7 +106,7 @@ Public Class MainForm
             .Dock = DockStyle.Fill, .ColumnCount = 1, .RowCount = 7,
             .Padding = New Padding(8)}
         root.RowStyles.Add(New RowStyle(SizeType.Absolute, 38))   ' フォルダ
-        root.RowStyles.Add(New RowStyle(SizeType.Absolute, 158))  ' ルール
+        root.RowStyles.Add(New RowStyle(SizeType.Absolute, 192))  ' ルール
         _extraRow = New RowStyle(SizeType.Absolute, 0)            ' 有料版追加パネル
         root.RowStyles.Add(_extraRow)
         root.RowStyles.Add(New RowStyle(SizeType.Absolute, 28))   ' 版の案内
@@ -88,6 +123,7 @@ Public Class MainForm
         folderRow.Controls.Add(_folderText)
         folderRow.Controls.Add(MakeButton("フォルダを選ぶ", AddressOf OnPickFolder))
         folderRow.Controls.Add(MakeButton("再読み込み", Sub() RefreshFileList()))
+        folderRow.Controls.Add(MakeButton("「送る」に登録/解除", AddressOf OnToggleSendTo))
         root.Controls.Add(folderRow, 0, 0)
 
         ' ルール
@@ -102,7 +138,8 @@ Public Class MainForm
         _modeSequence = New RadioButton With {.Text = "連番", .Checked = True, .AutoSize = True}
         _modeReplace = New RadioButton With {.Text = "置換", .AutoSize = True}
         _modeDate = New RadioButton With {.Text = "日付(更新日時)", .AutoSize = True}
-        For Each rb In {_modeSequence, _modeReplace, _modeDate}
+        _modeTemplate = New RadioButton With {.Text = "テンプレート", .AutoSize = True}
+        For Each rb In {_modeSequence, _modeReplace, _modeDate, _modeTemplate}
             AddHandler rb.CheckedChanged, AddressOf OnRuleChanged
             modeRow.Controls.Add(rb)
         Next
@@ -153,7 +190,17 @@ Public Class MainForm
         dateRow.Controls.Add(_autoNumberCheck)
         ruleFlow.Controls.Add(dateRow)
 
-        For Each tb In {_prefixText, _suffixText, _findText, _replaceText, _dateFormatText}
+        Dim tplRow As New FlowLayoutPanel With {.AutoSize = True, .WrapContents = False}
+        _templateText = MakeTextBox(300)
+        _templateText.Text = "{parent}_{seq:001}"
+        tplRow.Controls.Add(MakeLabel("テンプレート:"))
+        tplRow.Controls.Add(_templateText)
+        tplRow.Controls.Add(MakeLabel(
+            "({seq:001} {modified:yyyyMMdd} {created:yyyyMMdd} {parent} {name} {ext}、拡張子は自動)"))
+        ruleFlow.Controls.Add(tplRow)
+
+        For Each tb In {_prefixText, _suffixText, _findText, _replaceText,
+                        _dateFormatText, _templateText}
             AddHandler tb.TextChanged, AddressOf OnRuleChanged
         Next
         For Each nud In {_startNum, _stepNum, _digitsNum}
@@ -191,14 +238,17 @@ Public Class MainForm
             .HeaderText = "状態", .FillWeight = 10})
         _grid.Columns.Add(New DataGridViewTextBoxColumn With {
             .HeaderText = "メモ", .FillWeight = 14})
+        _grid.AllowDrop = True
+        AddHandler _grid.DragEnter, AddressOf HandleDragEnter
+        AddHandler _grid.DragDrop, AddressOf HandleDragDrop
         root.Controls.Add(_grid, 0, 4)
 
         ' 操作行
         Dim actionRow As New FlowLayoutPanel With {
             .Dock = DockStyle.Fill, .WrapContents = False}
-        Dim execButton = MakeButton("リネーム実行", AddressOf OnExecute)
-        execButton.Font = New Font(Font, FontStyle.Bold)
-        actionRow.Controls.Add(execButton)
+        _execButton = MakeButton("リネーム実行", AddressOf OnExecute)
+        _execButton.Font = New Font(Font, FontStyle.Bold)
+        actionRow.Controls.Add(_execButton)
         actionRow.Controls.Add(MakeLabel("  履歴:"))
         _historyCombo = New ComboBox With {
             .DropDownStyle = ComboBoxStyle.DropDownList, .Width = 260,
@@ -241,6 +291,7 @@ Public Class MainForm
     Protected Function CurrentMode() As RenameMode
         If _modeReplace.Checked Then Return RenameMode.Replace
         If _modeDate.Checked Then Return RenameMode.DateTime
+        If _modeTemplate.Checked Then Return RenameMode.Template
         Return RenameMode.Sequence
     End Function
 
@@ -256,7 +307,9 @@ Public Class MainForm
             .CaseSensitive = _caseCheck.Checked,
             .DateFormat = If(_dateFormatText.Text.Trim() = "",
                              "yyyyMMdd_HHmmss", _dateFormatText.Text.Trim()),
-            .AutoNumberOnDuplicate = _autoNumberCheck.Checked}
+            .AutoNumberOnDuplicate = _autoNumberCheck.Checked,
+            .TemplateText = If(_templateText.Text.Trim() = "",
+                               "{parent}_{seq:001}", _templateText.Text.Trim())}
     End Function
 
     Protected Sub ApplyRule(rule As RenameRule)
@@ -264,6 +317,7 @@ Public Class MainForm
         _modeSequence.Checked = (rule.Mode = RenameMode.Sequence)
         _modeReplace.Checked = (rule.Mode = RenameMode.Replace)
         _modeDate.Checked = (rule.Mode = RenameMode.DateTime)
+        _modeTemplate.Checked = (rule.Mode = RenameMode.Template)
         _prefixText.Text = rule.Prefix
         _suffixText.Text = rule.Suffix
         _startNum.Value = Math.Max(_startNum.Minimum,
@@ -278,6 +332,8 @@ Public Class MainForm
         _caseCheck.Checked = rule.CaseSensitive
         _dateFormatText.Text = rule.DateFormat
         _autoNumberCheck.Checked = rule.AutoNumberOnDuplicate
+        _templateText.Text = If(String.IsNullOrEmpty(rule.TemplateText),
+                                "{parent}_{seq:001}", rule.TemplateText)
         _loading = False
     End Sub
 
@@ -337,6 +393,9 @@ Public Class MainForm
         Dim ok = _plan.Where(Function(it) it.Status = PlanStatus.Ok).Count()
         Dim err = _plan.Where(Function(it) it.Status = PlanStatus.Error).Count()
         Dim same = _plan.Where(Function(it) it.Status = PlanStatus.Unchanged).Count()
+        If _execButton IsNot Nothing Then
+            _execButton.Enabled = (err = 0 AndAlso ok > 0)
+        End If
         SetStatus($"対象{_plan.Count}件 / 変更可{ok}件 / 変更なし{same}件 / エラー{err}件" &
                   If(err > 0, "(エラーがあると実行できません)", ""))
     End Sub
@@ -437,14 +496,34 @@ Public Class MainForm
     Private Sub HandleDragDrop(sender As Object, e As DragEventArgs)
         Dim paths = TryCast(e.Data.GetData(DataFormats.FileDrop), String())
         If paths Is Nothing OrElse paths.Length = 0 Then Return
-        If paths.Length = 1 AndAlso Directory.Exists(paths(0)) Then
-            _droppedFiles = Nothing
-            _folderText.Text = paths(0)
-        Else
-            _droppedFiles = paths.Where(Function(p) File.Exists(p)).ToList()
-            _folderText.Text = "(ドロップしたファイル)"
-        End If
-        RefreshFileList()
+        AcceptIntakePaths(paths.ToList())
+    End Sub
+
+    ''' <summary>「送る」メニューへの登録/解除(現在の実行ファイルを指す)。</summary>
+    Protected Overridable ReadOnly Property SendToShortcutName As String
+        Get
+            Return "一括リネーム工房"
+        End Get
+    End Property
+
+    Private Sub OnToggleSendTo(sender As Object, e As EventArgs)
+        Try
+            If PathIntake.IsSendToRegistered(SendToShortcutName) Then
+                PathIntake.UnregisterSendTo(SendToShortcutName)
+                SetStatus("エクスプローラーの「送る」から外しました。")
+            Else
+                Dim exePath = Environment.ProcessPath
+                If String.IsNullOrEmpty(exePath) Then
+                    exePath = Application.ExecutablePath
+                End If
+                PathIntake.RegisterSendTo(exePath, SendToShortcutName)
+                SetStatus("エクスプローラーの「送る」に登録しました。" &
+                          "ファイルを選んで「送る」から取り込めます。")
+            End If
+        Catch ex As Exception
+            MessageBox.Show($"「送る」の登録/解除に失敗しました。{vbLf}{ex.Message}",
+                            "送る", MessageBoxButtons.OK, MessageBoxIcon.Error)
+        End Try
     End Sub
 
     Private Sub HandleFormClosing(sender As Object, e As FormClosingEventArgs)
