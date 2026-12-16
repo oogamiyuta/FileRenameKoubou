@@ -59,6 +59,14 @@ Public Class HistoryStore
         Save()
     End Sub
 
+    ''' <summary>途中失敗・実行中のまま残った履歴(再起動後の復旧対象)。</summary>
+    Public Function RecoverableEntries() As List(Of HistoryEntry)
+        Return Entries.Where(
+            Function(e) Not e.Undone AndAlso
+                        (e.State = "executing" OrElse e.State = "partial" OrElse
+                         e.State = "undoing")).ToList()
+    End Function
+
     ''' <summary>まだ戻していない直近の履歴。なければ Nothing。</summary>
     Public Function LatestUndoable() As HistoryEntry
         For i As Integer = Entries.Count - 1 To 0 Step -1

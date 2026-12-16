@@ -12,9 +12,9 @@
     <OptionExplicit>On</OptionExplicit>
     <OptionInfer>On</OptionInfer>
     <Nullable>disable</Nullable>
-    <Version>1.0.0</Version>
-    <AssemblyVersion>1.0.0.0</AssemblyVersion>
-    <FileVersion>1.0.0.0</FileVersion>
+    <Version>1.1.0</Version>
+    <AssemblyVersion>1.1.0.0</AssemblyVersion>
+    <FileVersion>1.1.0.0</FileVersion>
     <Product>一括リネーム工房 (無料版)</Product>
     <Description>連番・置換・日付ルールでファイル名を一括リネームするツール「一括リネーム工房」無料版</Description>
   </PropertyGroup>
